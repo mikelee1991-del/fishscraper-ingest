@@ -10,10 +10,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from config import TARGET_CITIES  # noqa: E402
+from config import FISH_REPORT_HEADERS, FISH_REPORT_USER_AGENT, TARGET_CITIES  # noqa: E402
 from scrape_fish_reports import (  # noqa: E402
     WINDOW_ROW_KEYS,
     days_to_scrape,
+    fish_report_session,
     parse_day_html,
     publish_window,
     trailing_window,
@@ -43,6 +44,71 @@ HTML = """
     </tr>
   </tbody></table>
 </div>
+</body></html>
+"""
+
+CARD_HTML = """
+<html><body>
+<input type="date" id="dock-date" name="date" value="2026-09-28">
+<section class="dock-city" id="san-pedro">
+  <h2>San Pedro Fish Counts</h2>
+  <ul class="dock-landings">
+    <li class="spots-panel">
+      <div class="dock-landing">
+        <h3><a href="/charter_boats/freedom.php">Freedom</a></h3>
+        <span class="dock-from"><a href="/landings/22nd.php">22nd Street Landing</a></span>
+        <ul>
+          <li>1/2 Day</li>
+          <li><b>12</b> Anglers</li>
+        </ul>
+      </div>
+      <ul class="fish-counts">
+        <li>10 Rockfish</li>
+        <li>2 Lingcod</li>
+        <li><span>1 Rockfish <em>Released</em></span></li>
+      </ul>
+    </li>
+  </ul>
+</section>
+<section class="dock-city" id="san-diego">
+  <h2>San Diego Fish Counts</h2>
+  <ul class="dock-landings">
+    <li class="spots-panel">
+      <div class="dock-landing">
+        <h3><a href="/charter_boats/other.php">Other Boat</a></h3>
+        <span class="dock-from">Other Landing</span>
+        <ul>
+          <li>Full Day</li>
+          <li><b>4</b> Anglers</li>
+        </ul>
+      </div>
+      <ul class="fish-counts"><li>3 Yellowtail</li></ul>
+    </li>
+  </ul>
+</section>
+</body></html>
+"""
+
+FALLBACK_HTML = """
+<html><body>
+<p class="dock-note">There are no boat counts to show for December 25, 2026. Here are the most recent ones before it.</p>
+<input type="date" id="dock-date" name="date" value="2026-12-24">
+<section class="dock-city" id="san-pedro">
+  <h2>San Pedro Fish Counts</h2>
+  <ul class="dock-landings">
+    <li class="spots-panel">
+      <div class="dock-landing">
+        <h3><a href="/charter_boats/nativesun.php">Native Sun</a></h3>
+        <span class="dock-from">22nd Street Landing</span>
+        <ul>
+          <li>3/4 Day</li>
+          <li><b>41</b> Anglers</li>
+        </ul>
+      </div>
+      <ul class="fish-counts"><li>10 Calico Bass</li></ul>
+    </li>
+  </ul>
+</section>
 </body></html>
 """
 
@@ -92,6 +158,33 @@ def main() -> None:
     older = parse_day_html(HTML.replace("San Pedro Fish Counts", "Long Beach Fish Counts"), other_day)
     assert older and older[0]["date"] == other_day.isoformat()
     assert older[0]["city"] == "Long Beach"
+
+    cards = parse_day_html(CARD_HTML, day)
+    assert len(cards) == 1, cards
+    card = cards[0]
+    assert window_row_ok(card)
+    assert card["boat_name"] == "Freedom"
+    assert card["boat_url"] == "/charter_boats/freedom.php"
+    assert card["landing_name"] == "22nd Street Landing"
+    assert card["city_line"] == "San Pedro, CA"
+    assert card["anglers"] == 12
+    assert card["trip_type"] == "1/2 Day"
+    assert card["total_fish_kept"] == 12
+    assert card["species"][-1] == {"species": "Rockfish", "count": 1, "released": True}
+    assert all(r["city"] != "San Diego" for r in cards)
+
+    fallback_day = datetime(2026, 12, 25).date()
+    assert parse_day_html(FALLBACK_HTML, fallback_day) == []
+    kept_fallback = parse_day_html(FALLBACK_HTML, datetime(2026, 12, 24).date())
+    assert len(kept_fallback) == 1
+    assert kept_fallback[0]["boat_name"] == "Native Sun"
+
+    session = fish_report_session()
+    assert session.headers["User-Agent"] == FISH_REPORT_USER_AGENT
+    assert session.headers["User-Agent"].startswith("Mozilla/5.0")
+    assert "FishScraper-research" not in session.headers["User-Agent"]
+    assert session.headers["Accept"].startswith("text/html")
+    assert FISH_REPORT_HEADERS["User-Agent"] == FISH_REPORT_USER_AGENT
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "fish_reports_window.jsonl"
