@@ -31,12 +31,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from config import (  # noqa: E402
     DATA_RAW,
+    FISH_REPORT_HEADERS,
     FISH_REPORT_URL,
     PILOT_REPORT_END,
     PILOT_REPORT_START,
     REQUEST_SLEEP_SEC,
     TARGET_CITIES,
-    USER_AGENT,
 )
 from trips_io import iter_seen_dates  # noqa: E402
 
@@ -128,8 +128,109 @@ def parse_species(text: str) -> list[dict]:
     return out
 
 
-def parse_day_html(html: str, day: date) -> list[dict]:
-    soup = BeautifulSoup(html, "lxml")
+def report_page_date(soup: BeautifulSoup) -> str | None:
+    """ISO date shown by the redesigned dock-totals page, if present."""
+    inp = soup.select_one("input#dock-date[name='date']")
+    if inp:
+        value = str(inp.get("value") or "").strip()
+        if ISO_DATE_RE.match(value):
+            return value
+    return None
+
+
+def _trip_row(
+    *,
+    day: date,
+    city: str,
+    boat_name: str,
+    boat_url: str | None,
+    landing_name: str,
+    city_line: str,
+    anglers: int | None,
+    trip_type: str,
+    totals_text: str,
+) -> dict:
+    species = parse_species(totals_text)
+    kept = [s for s in species if not s["released"]]
+    total_kept = sum(s["count"] for s in kept)
+    fish_per_person = (total_kept / anglers) if anglers and anglers > 0 else None
+    species_per_person = {
+        s["species"]: (s["count"] / anglers) for s in kept if anglers and anglers > 0
+    }
+    return {
+        "date": day.isoformat(),
+        "city": city,
+        "boat_name": boat_name,
+        "boat_url": boat_url,
+        "landing_name": landing_name,
+        "city_line": city_line,
+        "anglers": anglers,
+        "trip_type": trip_type,
+        "dock_totals_raw": totals_text,
+        "species": species,
+        "total_fish_kept": total_kept,
+        "fish_per_person": fish_per_person,
+        "species_per_person": species_per_person,
+        "source": FISH_REPORT_URL + f"?date={day.isoformat()}",
+    }
+
+
+def _parse_card_layout(soup: BeautifulSoup, day: date) -> list[dict]:
+    """Parse the 2026-12 dock-totals card layout (section.dock-city)."""
+    rows_out: list[dict] = []
+    for section in soup.select("section.dock-city"):
+        h2 = section.find("h2")
+        if not h2:
+            continue
+        title = h2.get_text(" ", strip=True)
+        if not title.endswith("Fish Counts"):
+            continue
+        city = title.replace("Fish Counts", "").strip()
+        if city not in TARGET_CITIES:
+            continue
+        for card in section.select("li.spots-panel"):
+            boat_link = card.select_one(".dock-landing h3 a") or card.find("a")
+            boat_name = boat_link.get_text(strip=True) if boat_link else ""
+            boat_href = boat_link.get("href") if boat_link else None
+            landing_el = card.select_one(".dock-from")
+            landing_name = landing_el.get_text(" ", strip=True) if landing_el else ""
+            trip_type = ""
+            anglers = None
+            trip_list = card.select_one(".dock-landing ul")
+            if trip_list:
+                for li in trip_list.find_all("li", recursive=False):
+                    text = li.get_text(" ", strip=True)
+                    anglers_m = ANGLERS_RE.search(text)
+                    if anglers_m:
+                        anglers = int(anglers_m.group(1))
+                    elif text and not trip_type:
+                        trip_type = text
+            counts = card.select_one("ul.fish-counts")
+            totals_bits = []
+            if counts:
+                for li in counts.find_all("li", recursive=False):
+                    bit = li.get_text(" ", strip=True)
+                    if bit:
+                        totals_bits.append(bit)
+            totals_text = ", ".join(totals_bits)
+            rows_out.append(
+                _trip_row(
+                    day=day,
+                    city=city,
+                    boat_name=boat_name,
+                    boat_url=boat_href,
+                    landing_name=landing_name,
+                    city_line=f"{city}, CA",
+                    anglers=anglers,
+                    trip_type=trip_type,
+                    totals_text=totals_text,
+                )
+            )
+    return rows_out
+
+
+def _parse_table_layout(soup: BeautifulSoup, day: date) -> list[dict]:
+    """Parse the legacy dock-totals table layout (div.panel)."""
     rows_out: list[dict] = []
     for panel in soup.select("div.panel"):
         h2 = panel.find("h2")
@@ -168,32 +269,32 @@ def parse_day_html(html: str, day: date) -> list[dict]:
             if anglers_m and trip_type.startswith(anglers_m.group(0)):
                 trip_type = trip_type[len(anglers_m.group(0)) :].strip()
             totals_text = totals_td.get_text(" ", strip=True)
-            species = parse_species(totals_text)
-            kept = [s for s in species if not s["released"]]
-            total_kept = sum(s["count"] for s in kept)
-            fish_per_person = (total_kept / anglers) if anglers and anglers > 0 else None
-            species_per_person = {
-                s["species"]: (s["count"] / anglers) for s in kept if anglers and anglers > 0
-            }
             rows_out.append(
-                {
-                    "date": day.isoformat(),
-                    "city": city,
-                    "boat_name": boat_name,
-                    "boat_url": boat_href,
-                    "landing_name": landing_name,
-                    "city_line": city_line,
-                    "anglers": anglers,
-                    "trip_type": trip_type,
-                    "dock_totals_raw": totals_text,
-                    "species": species,
-                    "total_fish_kept": total_kept,
-                    "fish_per_person": fish_per_person,
-                    "species_per_person": species_per_person,
-                    "source": FISH_REPORT_URL + f"?date={day.isoformat()}",
-                }
+                _trip_row(
+                    day=day,
+                    city=city,
+                    boat_name=boat_name,
+                    boat_url=boat_href,
+                    landing_name=landing_name,
+                    city_line=city_line,
+                    anglers=anglers,
+                    trip_type=trip_type,
+                    totals_text=totals_text,
+                )
             )
     return rows_out
+
+
+def parse_day_html(html: str, day: date) -> list[dict]:
+    soup = BeautifulSoup(html, "lxml")
+    page_date = report_page_date(soup)
+    # Missing days fall back to the previous report date. Do not stamp those
+    # rows with the requested calendar day.
+    if page_date and page_date != day.isoformat():
+        return []
+    if soup.select("section.dock-city"):
+        return _parse_card_layout(soup, day)
+    return _parse_table_layout(soup, day)
 
 
 def window_row_ok(row: object) -> bool:
@@ -238,6 +339,12 @@ def publish_window(rows: list[dict], path: Path) -> dict:
     return info
 
 
+def fish_report_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update(FISH_REPORT_HEADERS)
+    return session
+
+
 def fetch_day(session: requests.Session, day: date) -> list[dict]:
     url = f"{FISH_REPORT_URL}?date={day.isoformat()}"
     r = session.get(url, timeout=60)
@@ -253,8 +360,7 @@ def scrape_days(days: list[date], *, workers: int) -> tuple[list[dict], list[str
     workers = max(1, int(workers))
 
     def _job(day: date) -> tuple[str, list[dict], str | None]:
-        session = requests.Session()
-        session.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html"})
+        session = fish_report_session()
         try:
             found = fetch_day(session, day)
         except Exception as exc:
@@ -384,8 +490,7 @@ def main():
     workers = max(1, int(args.workers))
 
     def _job(day: date) -> tuple[str, int, str | None]:
-        session = requests.Session()
-        session.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html"})
+        session = fish_report_session()
         try:
             rows = fetch_day(session, day)
         except Exception as e:

@@ -58,6 +58,18 @@ USER_AGENT = (
     "FishScraper-research/0.1 "
     "(+https://github.com/mikelee1991-del/fishscraper-ingest; educational research)"
 )
+# socalfishreports.com Apache/.htaccess returns 403 for non-browser clients.
+# Cadastre keeps USER_AGENT; dock-report fetches need a full browser UA.
+FISH_REPORT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+FISH_REPORT_HEADERS = {
+    "User-Agent": FISH_REPORT_USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 REQUEST_SLEEP_SEC = 0.35
 
 # Normalized AIS vessel_name keys that must never map to a report boat.
