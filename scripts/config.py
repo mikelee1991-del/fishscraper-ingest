@@ -59,16 +59,16 @@ USER_AGENT = (
     "(+https://github.com/mikelee1991-del/fishscraper-ingest; educational research)"
 )
 # socalfishreports.com Apache/.htaccess returns 403 for non-browser clients.
-# Cadastre keeps USER_AGENT; dock-report fetches need a full browser UA.
+# Cadastre keeps USER_AGENT; dock-report fetches need a Firefox UA plus the
+# scfr_browser cookie. Chrome also wants a Referer; Firefox does not.
 FISH_REPORT_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
 )
 FISH_REPORT_HEADERS = {
     "User-Agent": FISH_REPORT_USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
+    "Cookie": "scfr_browser=1",
 }
 REQUEST_SLEEP_SEC = 0.35
 

@@ -180,11 +180,19 @@ def main() -> None:
     assert kept_fallback[0]["boat_name"] == "Native Sun"
 
     session = fish_report_session()
+    firefox_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) "
+        "Gecko/20100101 Firefox/133.0"
+    )
+    assert FISH_REPORT_USER_AGENT == firefox_ua
     assert session.headers["User-Agent"] == FISH_REPORT_USER_AGENT
     assert session.headers["User-Agent"].startswith("Mozilla/5.0")
+    assert "Firefox/133.0" in session.headers["User-Agent"]
     assert "FishScraper-research" not in session.headers["User-Agent"]
     assert session.headers["Accept"].startswith("text/html")
+    assert session.headers["Cookie"] == "scfr_browser=1"
     assert FISH_REPORT_HEADERS["User-Agent"] == FISH_REPORT_USER_AGENT
+    assert FISH_REPORT_HEADERS["Cookie"] == "scfr_browser=1"
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "fish_reports_window.jsonl"
