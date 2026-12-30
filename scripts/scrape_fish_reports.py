@@ -135,14 +135,28 @@ def parse_species(text: str) -> list[dict]:
     return out
 
 
+def dock_date_input(soup: BeautifulSoup):
+    """The redesigned page's date marker, if the input is present."""
+    return soup.select_one("input#dock-date[name='date']")
+
+
 def report_page_date(soup: BeautifulSoup) -> str | None:
     """ISO date shown by the redesigned dock-totals page, if present."""
-    inp = soup.select_one("input#dock-date[name='date']")
+    inp = dock_date_input(soup)
     if inp:
         value = str(inp.get("value") or "").strip()
         if ISO_DATE_RE.match(value):
             return value
     return None
+
+
+def unreadable_page_date_reason(soup: BeautifulSoup) -> str:
+    """Why the page date cannot be read. Call only when report_page_date is None."""
+    inp = dock_date_input(soup)
+    if inp is None:
+        return "missing input#dock-date"
+    raw = str(inp.get("value") or "").strip()
+    return f"unparseable input#dock-date value {raw!r}"
 
 
 def _trip_row(
@@ -295,9 +309,23 @@ def _parse_table_layout(soup: BeautifulSoup, day: date) -> list[dict]:
 def parse_day_html(html: str, day: date) -> list[dict]:
     soup = BeautifulSoup(html, "lxml")
     page_date = report_page_date(soup)
+    requested = day.isoformat()
+    # A missing or unreadable marker is not a day with no counts. Raise so
+    # fetch_day / scrape_days take the existing non-403 error path.
+    if page_date is None:
+        reason = unreadable_page_date_reason(soup)
+        raise ValueError(
+            f"{requested}: page date could not be read ({reason}); "
+            "refusing to publish rows for this date"
+        )
     # Missing days fall back to the previous report date. Do not stamp those
     # rows with the requested calendar day.
-    if page_date and page_date != day.isoformat():
+    if page_date != requested:
+        print(
+            f"{requested}: page showed {page_date}; skipping fallback rows",
+            file=sys.stderr,
+            flush=True,
+        )
         return []
     if soup.select("section.dock-city"):
         return _parse_card_layout(soup, day)

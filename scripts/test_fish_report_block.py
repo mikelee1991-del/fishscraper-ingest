@@ -27,6 +27,7 @@ from scrape_fish_reports import (  # noqa: E402
 
 HTML = """
 <html><body>
+<input type="date" id="dock-date" name="date" value="__DATE__">
 <div class="panel">
   <h2>San Pedro Fish Counts</h2>
   <table><tbody>
@@ -104,7 +105,7 @@ def _http_handler(status_by_date: dict[str, int], html: str = HTML):
         day = url.rsplit("date=", 1)[-1]
         status = status_by_date[day]
         if status == 200:
-            return FakeResponse(200, html)
+            return FakeResponse(200, html.replace("__DATE__", day))
         return FakeResponse(status, "forbidden" if status == 403 else "error")
 
     return handler
@@ -470,7 +471,7 @@ def test_partial_failure_keeps_existing_behavior() -> None:
     def handler(url: str) -> FakeResponse:
         day = url.rsplit("date=", 1)[-1]
         if day == START:
-            return FakeResponse(200, HTML)
+            return FakeResponse(200, HTML.replace("__DATE__", day))
         return FakeResponse(403, "forbidden")
 
     with tempfile.TemporaryDirectory() as tmp:
