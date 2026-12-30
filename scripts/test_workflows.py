@@ -218,6 +218,17 @@ def main() -> None:
     assert "workflow_dispatch" in fish
     assert "21" in fish
     assert "scrape_fish_reports.py" in fish
+    assert "id: scrape" in fish
+    assert "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}" in fish
+    assert "if: steps.scrape.outputs.skip_upload != 'true'" in fish
+    assert "continue-on-error" not in fish
+    assert "|| true" not in fish
+    scrape_at = fish.index("Scrape a fresh trailing window")
+    upload_at = fish.index("Upload / update GitHub Release asset")
+    assert scrape_at < upload_at
+    upload_block = fish[upload_at:]
+    assert "if: steps.scrape.outputs.skip_upload != 'true'" in upload_block
+    assert "Missing $ASSET" in upload_block
 
     for name, text in (("cadastre", cadastre), ("fish", fish)):
         assert "CLOUDFLARE" not in text, name
