@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 from pathlib import Path
@@ -365,6 +366,20 @@ def main() -> None:
     live_block = ingest.split("Download live shards", 1)[1].split("Local ais_daily coverage", 1)[0]
     assert "gh release download" not in live_block or "|| true" not in live_block
     assert "delete-asset" not in live_block
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from public_failure import summarize
+
+    assert summarize("ValueError: boom\n") is None
+    assert (
+        summarize(
+            "Traceback (most recent call last):\n"
+            '  File "scripts/merge_ais_daily.py", line 12, in merge\n'
+            "ValueError: hidden message\n"
+        )
+        == "python_failure ValueError merge_ais_daily.py:12"
+    )
+    assert summarize("OSError happened\n") is None
 
     _check_log_filter(ingest)
     _check_gh_wrapper(ingest)

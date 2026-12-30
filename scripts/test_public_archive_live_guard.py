@@ -85,24 +85,37 @@ def main() -> None:
         bad.mkdir()
         _day(bad / "ais_2015-01-01.parquet", "cadastre")
         (bad / "ais_2015-01-02.parquet").write_bytes(b"not-a-real-parquet")
-        assert public_day_pack_status(bad / "ais_2015-01-02.parquet") == "refuse"
+        assert public_day_pack_status(bad / "ais_2015-01-02.parquet") == "unreadable"
         _refuses(bad, tmp_p / "unreadable.tar.zst")
 
         live_day = tmp_p / "live-day"
         live_day.mkdir()
         _day(live_day / "ais_2015-01-01.parquet", "cadastre")
         _day(live_day / "ais_2026-12-01.parquet", "aisstream")
-        _refuses(live_day, tmp_p / "aisstream.tar.zst")
+        live_out = tmp_p / "aisstream.tar.zst"
+        live_meta = pack_archive(live_day, live_out, min_files=1, cadastre_only=True)
+        assert live_meta["n_files"] == 1
+        assert (live_day / "ais_2026-12-01.parquet").is_file()
+        assert archive_contains_live_derived(live_out) is False
 
         mixed = tmp_p / "mixed"
         mixed.mkdir()
+        _day(mixed / "ais_2015-01-01.parquet", "cadastre")
         _day(mixed / "ais_2026-12-02.parquet", ["aisstream", "cadastre"])
-        _refuses(mixed, tmp_p / "mixed.tar.zst")
+        mixed_out = tmp_p / "mixed.tar.zst"
+        mixed_meta = pack_archive(mixed, mixed_out, min_files=1, cadastre_only=True)
+        assert mixed_meta["n_files"] == 1
+        assert (mixed / "ais_2026-12-02.parquet").is_file()
+        assert public_day_pack_status(mixed / "ais_2026-12-02.parquet") == "omit_mixed"
 
         other = tmp_p / "other"
         other.mkdir()
+        _day(other / "ais_2015-01-01.parquet", "cadastre")
         _day(other / "ais_2026-12-03.parquet", "partner")
-        _refuses(other, tmp_p / "other.tar.zst")
+        other_out = tmp_p / "other.tar.zst"
+        other_meta = pack_archive(other, other_out, min_files=1, cadastre_only=True)
+        assert other_meta["n_files"] == 1
+        assert (other / "ais_2026-12-03.parquet").is_file()
 
         live = ais / "live-1-ais_2026-12-03.parquet"
         live.write_bytes(_day_bytes())

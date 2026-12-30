@@ -22,7 +22,7 @@ Private FishScraper (PR #93) downloads these assets and ignores a Cadastre archi
 
 | Tag | Asset | What it is |
 |-----|--------|------------|
-| `ais-daily-archive` | `ais_daily.tar.zst` | Fleet-filtered SoCal daily parquet. Packed with `--cadastre-only` and uploaded only when **≥3500** government day files remain. Unreadable days, aisstream rows, and any non-government source are refused. Legacy days with no `ais_source` column, or with no `ais_source` values, still pack. Live shards are never packed. |
+| `ais-daily-archive` | `ais_daily.tar.zst` | Fleet-filtered SoCal daily parquet. Packed with `--cadastre-only` and uploaded only when **≥3500** government day files remain after live-source days are left out. Unreadable days fail the pack. Legacy days with no `ais_source` column, or with no `ais_source` values, still pack. Live shards are never packed. |
 | `fish-reports-latest` | `fish_reports_window.jsonl` | Every boat row from a **fresh** trailing scrape (the whole window, not a delta). The consumer replaces those calendar dates. |
 
 Rows are limited to the SoCal bbox and the fleet allowlist (`deploy/accepted_names.json` unioned with the MMSI maps in `scripts/config.py`). Extract **refuses to run** if that allowlist is empty. This repo does not publish the national Cadastre.

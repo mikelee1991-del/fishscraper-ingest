@@ -55,19 +55,35 @@ class FetchError(Exception):
 
 
 def _retry_attempts() -> int:
-    raw = os.environ.get("FETCH_RETRY_ATTEMPTS", "6")
+    raw = os.environ.get("FETCH_RETRY_ATTEMPTS", "16")
     try:
         return max(1, int(raw))
     except ValueError:
-        return 6
+        return 16
 
 
 def _retry_wait() -> float:
-    raw = os.environ.get("FETCH_RETRY_WAIT", "2")
+    raw = os.environ.get("FETCH_RETRY_WAIT", "3")
     try:
         return max(0.0, float(raw))
     except ValueError:
-        return 2.0
+        return 3.0
+
+
+def _retry_window() -> float:
+    raw = os.environ.get("FETCH_RETRY_WINDOW", "45")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 45.0
+
+
+def _listing_gap() -> float:
+    raw = os.environ.get("FETCH_LISTING_GAP", "3")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 3.0
 
 
 def _is_shard_name(name: str) -> bool:
@@ -236,8 +252,11 @@ def download_with_retries(
     accepted: dict[str, dict] = {}
     attempts = _retry_attempts()
     wait = _retry_wait()
+    window = _retry_window()
+    started = time.monotonic()
+    attempt = 0
 
-    for attempt in range(attempts):
+    while True:
         listing = _listing_map(view_release(repo, tag, token, view_fail))
         still: list[str] = []
         retry_download: list[str] = []
@@ -258,7 +277,9 @@ def download_with_retries(
         if not still:
             return accepted
 
-        if attempt + 1 >= attempts:
+        attempt += 1
+        elapsed = time.monotonic() - started
+        if attempt >= attempts and elapsed >= window:
             break
 
         if retry_download:
@@ -372,7 +393,9 @@ def assemble_shards(sources: list[tuple[str, Path]], dest: Path) -> int:
                 chosen = candidate
                 break
             if chosen is None:
-                raise FetchError("legacy download incomplete")
+                if label == "private":
+                    raise FetchError(FAIL_PRIVATE_DOWNLOAD)
+                raise FetchError(FAIL_LEGACY_DOWNLOAD)
             used.add(chosen)
             shutil.copy2(path, dest / chosen)
             count += 1
@@ -393,8 +416,12 @@ def fetch_source(
         raise FetchError(FAIL_MISSING_TOKEN)
     if not token.strip():
         raise FetchError(view_fail)
-    assets = view_release(repo, tag, token, view_fail)
-    start_names = _wanted_names(assets)
+    first = view_release(repo, tag, token, view_fail)
+    gap = _listing_gap()
+    if gap:
+        time.sleep(gap)
+    second = view_release(repo, tag, token, view_fail)
+    start_names = sorted(set(_wanted_names(first)) | set(_wanted_names(second)))
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)

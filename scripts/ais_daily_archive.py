@@ -66,12 +66,12 @@ def live_shard_paths(ais_dir: Path) -> list[Path]:
 
 
 def public_day_pack_status(path: Path) -> str:
-    """Return pack or refuse for a public-archive day file.
+    """Return pack, omit, or unreadable for a public-archive day file.
 
-    Unreadable files are refused. Files with no ais_source column, or with
-    an ais_source column whose values are all missing, are legacy government
-    days and may pack. Any aisstream row, or any non-empty source other than
-    cadastre, is refused.
+    Readable files with no ais_source column, or with no values in it, pack.
+    Readable files whose every non-empty source is cadastre pack. Readable
+    files with any aisstream row or any other source are omitted. Unreadable
+    or corrupt files are damage and must fail the pack.
     """
     try:
         import pyarrow.parquet as pq
@@ -92,27 +92,40 @@ def public_day_pack_status(path: Path) -> str:
             return "pack"
         if nonempty <= {"cadastre"}:
             return "pack"
-        return "refuse"
+        if nonempty == {"aisstream", "cadastre"}:
+            return "omit_mixed"
+        return "omit"
     except Exception:
-        return "refuse"
+        return "unreadable"
 
 
 def cadastre_pack_files(ais_dir: Path, *, cadastre_only: bool) -> list[Path]:
     """Day files eligible for the public ais-daily-archive Release.
 
-    Live shards (live-*.parquet) are never packed. With cadastre_only, a day
-    that cannot be read, or that contains any non-government source, is
-    refused rather than packed as unknown.
+    Live shards (live-*.parquet) are never packed. With cadastre_only,
+    live-source days are left out and the source folder is not modified.
+    Unreadable days fail the pack.
     """
     if live_shard_paths(ais_dir):
         raise SystemExit("Refusing to pack: live shard files are present")
     files: list[Path] = []
+    left_out = 0
+    left_out_mixed = 0
     for path in sorted(ais_dir.glob("ais_*.parquet")):
         if not DAY_PARQUET_RE.match(path.name):
             continue
-        if cadastre_only and public_day_pack_status(path) != "pack":
-            raise SystemExit("Refusing to pack: day file is unreadable or not government AIS")
+        if cadastre_only:
+            status = public_day_pack_status(path)
+            if status == "unreadable":
+                raise SystemExit("Refusing to pack: day file is unreadable or corrupt")
+            if status in {"omit", "omit_mixed"}:
+                left_out += 1
+                if status == "omit_mixed":
+                    left_out_mixed += 1
+                continue
         files.append(path)
+    if cadastre_only:
+        print(json.dumps({"left_out": left_out, "left_out_mixed": left_out_mixed}))
     return files
 
 

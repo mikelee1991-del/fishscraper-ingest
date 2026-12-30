@@ -98,6 +98,16 @@ if args[:2] == ["release", "view"]:
     if mode == "bad-token" and repo.endswith("/FishScraper"):
         sys.stderr.write("HTTP 403 permission denied\n")
         sys.exit(1)
+    if mode == "first-listing-gap" and repo.endswith("/FishScraper") and state["views"] == 1:
+        hidden = repo_dir / race_name
+        stash = repo_dir / (".stash-" + race_name)
+        if hidden.is_file():
+            hidden.rename(stash)
+    if mode == "first-listing-gap" and repo.endswith("/FishScraper") and state["views"] >= 2:
+        hidden = repo_dir / race_name
+        stash = repo_dir / (".stash-" + race_name)
+        if stash.is_file() and not hidden.is_file():
+            stash.rename(hidden)
     if mode == "vanish-briefly" and repo.endswith("/FishScraper"):
         hidden = repo_dir / race_name
         stash = repo_dir / (".stash-" + race_name)
@@ -209,6 +219,8 @@ def _run(tmp: Path, *, token: str | None, mode: str = "ok") -> subprocess.Comple
     env["GITHUB_TOKEN"] = LEGACY_TOKEN
     env["FETCH_RETRY_ATTEMPTS"] = "5"
     env["FETCH_RETRY_WAIT"] = "0.05"
+    env["FETCH_RETRY_WINDOW"] = "0.4"
+    env["FETCH_LISTING_GAP"] = "0"
     if token is None:
         env.pop("FISHSCRAPER_RELEASE_READ_TOKEN", None)
     else:
@@ -386,6 +398,14 @@ def main() -> None:
         assert legacy_fail.returncode != 0
         assert "legacy release unreadable" in legacy_fail.stdout
         _assert_clean_output(legacy_fail)
+
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        _seed_both(tmp / "store")
+        gap = _run(tmp, token=TOKEN, mode="first-listing-gap")
+        assert gap.returncode == 0, gap.stderr + gap.stdout
+        assert (tmp / "assemble" / "live-9-ais_2026-12-29.parquet").is_file()
+        _assert_clean_output(gap)
 
     _test_collision()
     print("test_fetch_live_shards: ok")

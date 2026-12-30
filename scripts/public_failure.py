@@ -11,31 +11,42 @@ import re
 import sys
 from pathlib import Path
 
-FRAME = re.compile(r'File "([^"]+)", line (\d+)')
-EXC = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt|Warning)?)\b")
+FRAME = re.compile(r'^\s*File "([^"]+)", line (\d+)')
+EXC = re.compile(r"^([A-Za-z_][A-Za-z0-9_\.]*)(?::\s*.*)?$")
+TRACEBACK = "Traceback (most recent call last):"
 
 
 def summarize(text: str) -> str | None:
+    lines = text.splitlines()
+    start = None
+    for index, raw in enumerate(lines):
+        if raw.strip() == TRACEBACK:
+            start = index
+    if start is None:
+        return None
     last_file = ""
     last_line = ""
-    last_exc = ""
-    for raw in text.splitlines():
-        frame = FRAME.search(raw)
+    final = ""
+    for raw in lines[start + 1 :]:
+        frame = FRAME.match(raw)
         if frame:
             last_file = Path(frame.group(1)).name
             last_line = frame.group(2)
+            final = ""
             continue
         stripped = raw.strip()
-        match = EXC.match(stripped)
-        if match and (stripped.endswith("Error") or ":" in stripped or stripped.endswith("Exit")):
-            name = match.group(1)
-            if name not in {"File", "Traceback"}:
-                last_exc = name
-    if last_exc and last_file and last_line:
-        return f"python_failure {last_exc} {last_file}:{last_line}"
-    if last_exc:
-        return f"python_failure {last_exc} unknown:0"
-    return None
+        if not stripped or stripped.startswith("^") or raw.startswith(" "):
+            continue
+        final = stripped
+    if not (last_file and last_line and final):
+        return None
+    match = EXC.match(final)
+    if not match:
+        return None
+    name = match.group(1).split(".")[-1]
+    if name in {"File", "Traceback"}:
+        return None
+    return f"python_failure {name} {last_file}:{last_line}"
 
 
 def main() -> None:
