@@ -15,15 +15,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ais_daily_archive import (  # noqa: E402
     archive_contains_live_derived,
     pack_archive,
+    public_day_pack_status,
     unpack_archive,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _day(path: Path, source: str | list[str]) -> None:
+def _day(path: Path, source: str | list[str] | None) -> None:
+    if source is None:
+        pq.write_table(pa.table({"n": [1]}), path)
+        return
     values = source if isinstance(source, list) else [source]
     pq.write_table(pa.table({"ais_source": values, "n": list(range(len(values)))}), path)
+
+
+def _refuses(ais: Path, out: Path) -> None:
+    try:
+        pack_archive(ais, out, min_files=0, cadastre_only=True)
+    except SystemExit:
+        return
+    raise AssertionError("pack should refuse")
 
 
 def main() -> None:
@@ -54,20 +66,46 @@ def main() -> None:
         ais = tmp_p / "ais_daily"
         ais.mkdir()
         _day(ais / "ais_2015-01-01.parquet", "cadastre")
-        _day(ais / "ais_2015-01-02.parquet", "unknown")
-        _day(ais / "ais_2026-12-01.parquet", "aisstream")
-        _day(ais / "ais_2026-12-02.parquet", ["aisstream", "cadastre"])
+        _day(ais / "ais_2015-01-02.parquet", None)
+        _day(ais / "ais_2015-01-03.parquet", ["", ""])
         out = tmp_p / "ais_daily.tar.zst"
-        meta = pack_archive(ais, out, min_files=2, cadastre_only=True)
-        assert meta["n_files"] == 2
+        meta = pack_archive(ais, out, min_files=3, cadastre_only=True)
+        assert meta["n_files"] == 3
         assert archive_contains_live_derived(out) is False
         dest = tmp_p / "unpacked"
         unpack_archive(out, dest)
         names = sorted(p.name for p in (dest / "ais_daily").glob("*.parquet"))
-        assert names == ["ais_2015-01-01.parquet", "ais_2015-01-02.parquet"]
+        assert names == [
+            "ais_2015-01-01.parquet",
+            "ais_2015-01-02.parquet",
+            "ais_2015-01-03.parquet",
+        ]
+
+        bad = tmp_p / "bad"
+        bad.mkdir()
+        _day(bad / "ais_2015-01-01.parquet", "cadastre")
+        (bad / "ais_2015-01-02.parquet").write_bytes(b"not-a-real-parquet")
+        assert public_day_pack_status(bad / "ais_2015-01-02.parquet") == "refuse"
+        _refuses(bad, tmp_p / "unreadable.tar.zst")
+
+        live_day = tmp_p / "live-day"
+        live_day.mkdir()
+        _day(live_day / "ais_2015-01-01.parquet", "cadastre")
+        _day(live_day / "ais_2026-12-01.parquet", "aisstream")
+        _refuses(live_day, tmp_p / "aisstream.tar.zst")
+
+        mixed = tmp_p / "mixed"
+        mixed.mkdir()
+        _day(mixed / "ais_2026-12-02.parquet", ["aisstream", "cadastre"])
+        _refuses(mixed, tmp_p / "mixed.tar.zst")
+
+        other = tmp_p / "other"
+        other.mkdir()
+        _day(other / "ais_2026-12-03.parquet", "partner")
+        _refuses(other, tmp_p / "other.tar.zst")
 
         live = ais / "live-1-ais_2026-12-03.parquet"
-        live.write_bytes(b"PAR1livePAR1")
+        live.write_bytes(_day_bytes())
         try:
             pack_archive(ais, tmp_p / "blocked.tar.zst", min_files=0, cadastre_only=True)
         except SystemExit as exc:
@@ -88,6 +126,13 @@ def main() -> None:
         assert archive_contains_live_derived(poisoned) is True
 
     print("test_public_archive_live_guard: ok")
+
+
+def _day_bytes() -> bytes:
+    table = pa.table({"n": [1]})
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    return sink.getvalue().to_pybytes()
 
 
 if __name__ == "__main__":

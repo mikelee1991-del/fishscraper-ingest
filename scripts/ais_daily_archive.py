@@ -65,31 +65,59 @@ def live_shard_paths(ais_dir: Path) -> list[Path]:
     return sorted(p for p in ais_dir.rglob("*.parquet") if LIVE_SHARD_RE.match(p.name))
 
 
+def public_day_pack_status(path: Path) -> str:
+    """Return pack or refuse for a public-archive day file.
+
+    Unreadable files are refused. Files with no ais_source column, or with
+    an ais_source column whose values are all missing, are legacy government
+    days and may pack. Any aisstream row, or any non-empty source other than
+    cadastre, is refused.
+    """
+    try:
+        import pyarrow.parquet as pq
+
+        schema_names = set(pq.ParquetFile(path).schema.names)
+        if "ais_source" not in schema_names:
+            return "pack"
+        table = pq.read_table(path, columns=["ais_source"])
+        nonempty: set[str] = set()
+        for value in table.column(0):
+            raw = value.as_py()
+            if raw is None:
+                continue
+            text = str(raw).strip()
+            if text:
+                nonempty.add(text)
+        if not nonempty:
+            return "pack"
+        if nonempty <= {"cadastre"}:
+            return "pack"
+        return "refuse"
+    except Exception:
+        return "refuse"
+
+
 def cadastre_pack_files(ais_dir: Path, *, cadastre_only: bool) -> list[Path]:
     """Day files eligible for the public ais-daily-archive Release.
 
-    Live shards (live-*.parquet) are never packed. With cadastre_only, days
-    tagged aisstream or mixed are omitted so live-derived rows cannot be
-    uploaded to the public archive.
+    Live shards (live-*.parquet) are never packed. With cadastre_only, a day
+    that cannot be read, or that contains any non-government source, is
+    refused rather than packed as unknown.
     """
-    from ais_day_source import classify_day_source, should_replace_with_cadastre
-
     if live_shard_paths(ais_dir):
         raise SystemExit("Refusing to pack: live shard files are present")
     files: list[Path] = []
     for path in sorted(ais_dir.glob("ais_*.parquet")):
         if not DAY_PARQUET_RE.match(path.name):
             continue
-        if cadastre_only and should_replace_with_cadastre(classify_day_source(path)):
-            continue
+        if cadastre_only and public_day_pack_status(path) != "pack":
+            raise SystemExit("Refusing to pack: day file is unreadable or not government AIS")
         files.append(path)
     return files
 
 
 def archive_contains_live_derived(archive: Path) -> bool:
-    """True when a packed archive holds live shards or aisstream/mixed days."""
-    from ais_day_source import classify_day_source, should_replace_with_cadastre
-
+    """True when a packed archive holds live shards or non-government days."""
     names = list(iter_archive_member_names(archive))
     if any(LIVE_SHARD_RE.match(Path(name).name) for name in names):
         return True
@@ -103,7 +131,7 @@ def archive_contains_live_derived(archive: Path) -> bool:
         if live_shard_paths(ais_dir):
             return True
         for path in ais_dir.glob("ais_*.parquet"):
-            if should_replace_with_cadastre(classify_day_source(path)):
+            if public_day_pack_status(path) != "pack":
                 return True
     return False
 

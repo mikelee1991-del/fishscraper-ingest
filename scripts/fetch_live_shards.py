@@ -5,6 +5,12 @@ Fail closed: a missing private token, an unreadable release, or a partial
 download exits non-zero before any merge. Prints only a fixed summary.
 Never prints tokens, asset URLs, gh stderr, or file contents.
 Never deletes release assets.
+
+The collector replaces the active run's shard and status.json with
+delete-then-upload. A size snapshot taken before a long download can go
+stale. This script bulk-downloads, then retries only the files that
+changed, vanished, or failed, accepting a file only when its size matches
+a listing read for that attempt.
 """
 
 from __future__ import annotations
@@ -16,6 +22,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,11 +37,37 @@ FAIL_PRIVATE_DOWNLOAD = "private download incomplete"
 FAIL_LEGACY_VIEW = "legacy release unreadable"
 FAIL_LEGACY_DOWNLOAD = "legacy download incomplete"
 
+AUTH_MARKERS = (
+    "http 401",
+    "http 403",
+    "bad credentials",
+    "resource not accessible",
+    "authentication",
+    "permission",
+    "requires authentication",
+)
+
 
 class FetchError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _retry_attempts() -> int:
+    raw = os.environ.get("FETCH_RETRY_ATTEMPTS", "6")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 6
+
+
+def _retry_wait() -> float:
+    raw = os.environ.get("FETCH_RETRY_WAIT", "2")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 2.0
 
 
 def _is_shard_name(name: str) -> bool:
@@ -49,7 +83,6 @@ def _run_gh(args: list[str], token: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["GH_TOKEN"] = token
     env["GITHUB_TOKEN"] = token
-    # Drop the private token from the child unless this call is the private read.
     env.pop("FISHSCRAPER_RELEASE_READ_TOKEN", None)
     return subprocess.run(
         ["gh", *args],
@@ -58,6 +91,11 @@ def _run_gh(args: list[str], token: str) -> subprocess.CompletedProcess[str]:
         env=env,
         check=False,
     )
+
+
+def _auth_failure(proc: subprocess.CompletedProcess[str]) -> bool:
+    blob = f"{proc.stdout}\n{proc.stderr}".lower()
+    return any(marker in blob for marker in AUTH_MARKERS)
 
 
 def view_release(repo: str, tag: str, token: str, fail_reason: str) -> list[dict]:
@@ -86,42 +124,52 @@ def view_release(repo: str, tag: str, token: str, fail_reason: str) -> list[dict
         cleaned.append(
             {
                 "name": name,
-                "size": int(size) if isinstance(size, int) or (isinstance(size, str) and str(size).isdigit()) else None,
+                "size": int(size)
+                if isinstance(size, int) or (isinstance(size, str) and str(size).isdigit())
+                else None,
                 "updated_at": str(updated) if updated else "",
             }
         )
     return cleaned
 
 
-def download_named_assets(
-    *,
-    repo: str,
-    tag: str,
-    token: str,
-    dest: Path,
-    assets: list[dict],
-    fail_reason: str,
-) -> None:
+def _listing_map(assets: list[dict]) -> dict[str, dict]:
+    return {item["name"]: item for item in assets}
+
+
+def bulk_download(repo: str, tag: str, token: str, dest: Path, fail_reason: str) -> None:
     dest.mkdir(parents=True, exist_ok=True)
-    for asset in assets:
-        name = asset["name"]
-        proc = _run_gh(
-            ["release", "download", tag, "-R", repo, "-p", name, "-D", str(dest)],
-            token,
-        )
-        path = dest / name
-        if proc.returncode != 0 or not path.is_file():
-            raise FetchError(fail_reason)
-        expected = asset.get("size")
-        if expected is not None and path.stat().st_size != expected:
-            raise FetchError(fail_reason)
-        if name.endswith(".parquet") and not _parquet_complete(path):
-            raise FetchError(fail_reason)
-        if name == STATUS_NAME:
-            try:
-                json.loads(path.read_text())
-            except Exception as exc:
-                raise FetchError(fail_reason) from exc
+    proc = _run_gh(
+        [
+            "release",
+            "download",
+            tag,
+            "-R",
+            repo,
+            "-p",
+            "live-*.parquet",
+            "-p",
+            "ais_*.parquet",
+            "-p",
+            STATUS_NAME,
+            "-D",
+            str(dest),
+            "--clobber",
+        ],
+        token,
+    )
+    if proc.returncode != 0 and _auth_failure(proc):
+        raise FetchError(fail_reason)
+
+
+def download_one(repo: str, tag: str, token: str, dest: Path, name: str, fail_reason: str) -> bool:
+    proc = _run_gh(
+        ["release", "download", tag, "-R", repo, "-p", name, "-D", str(dest), "--clobber"],
+        token,
+    )
+    if proc.returncode != 0 and _auth_failure(proc):
+        raise FetchError(fail_reason)
+    return proc.returncode == 0 and (dest / name).is_file()
 
 
 def _parquet_complete(path: Path) -> bool:
@@ -135,7 +183,105 @@ def _parquet_complete(path: Path) -> bool:
         if fh.read(4) != b"PAR1":
             return False
         fh.seek(size - 4)
-        return fh.read(4) == b"PAR1"
+        if fh.read(4) != b"PAR1":
+            return False
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        return True
+    try:
+        meta = pq.ParquetFile(path).metadata
+        return meta is not None and meta.num_rows >= 0
+    except Exception:
+        return False
+
+
+def _file_ok(path: Path, expected_size: int | None) -> bool:
+    if not path.is_file():
+        return False
+    if expected_size is not None and path.stat().st_size != expected_size:
+        return False
+    if path.name.endswith(".parquet") and not _parquet_complete(path):
+        return False
+    if path.name == STATUS_NAME:
+        try:
+            json.loads(path.read_text())
+        except Exception:
+            return False
+    return True
+
+
+def _wanted_names(assets: list[dict]) -> list[str]:
+    names = [item["name"] for item in assets if _is_shard_name(item["name"])]
+    if any(item["name"] == STATUS_NAME for item in assets):
+        names.append(STATUS_NAME)
+    return names
+
+
+def download_with_retries(
+    *,
+    repo: str,
+    tag: str,
+    token: str,
+    dest: Path,
+    start_names: list[str],
+    view_fail: str,
+    download_fail: str,
+) -> dict[str, dict]:
+    dest.mkdir(parents=True, exist_ok=True)
+    if start_names:
+        bulk_download(repo, tag, token, dest, view_fail)
+
+    pending = list(start_names)
+    accepted: dict[str, dict] = {}
+    attempts = _retry_attempts()
+    wait = _retry_wait()
+
+    for attempt in range(attempts):
+        listing = _listing_map(view_release(repo, tag, token, view_fail))
+        still: list[str] = []
+        retry_download: list[str] = []
+        for name in pending:
+            asset = listing.get(name)
+            path = dest / name
+            if asset is None:
+                still.append(name)
+                if path.exists():
+                    path.unlink()
+                continue
+            if _file_ok(path, asset.get("size")):
+                accepted[name] = asset
+                continue
+            retry_download.append(name)
+            still.append(name)
+
+        if not still:
+            return accepted
+
+        if attempt + 1 >= attempts:
+            break
+
+        if retry_download:
+            workers = min(8, len(retry_download))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(download_one, repo, tag, token, dest, name, view_fail)
+                    for name in retry_download
+                ]
+                for fut in as_completed(futures):
+                    fut.result()
+        if wait:
+            time.sleep(wait)
+        pending = still
+
+    listing = _listing_map(view_release(repo, tag, token, view_fail))
+    for name in start_names:
+        asset = listing.get(name)
+        path = dest / name
+        if asset is None or not _file_ok(path, asset.get("size")):
+            raise FetchError(download_fail)
+        accepted[name] = asset
+    return accepted
 
 
 def _wanted_assets(assets: list[dict]) -> tuple[list[dict], dict | None]:
@@ -195,6 +341,18 @@ def status_is_stale(
     return False
 
 
+def _candidate_names(original: str, label: str) -> list[str]:
+    day = _shard_day(original) or "1970-01-01"
+    names = [original]
+    if original.startswith("live-"):
+        names.append(f"live-{label}-{original[5:]}")
+    else:
+        names.append(f"live-{label}-{original}")
+    for index in range(2, 1000):
+        names.append(f"live-{label}-{index}-ais_{day}.parquet")
+    return names
+
+
 def assemble_shards(sources: list[tuple[str, Path]], dest: Path) -> int:
     dest.mkdir(parents=True, exist_ok=True)
     used: set[str] = set()
@@ -205,14 +363,18 @@ def assemble_shards(sources: list[tuple[str, Path]], dest: Path) -> int:
         for path in sorted(folder.glob("*.parquet")):
             if not _is_shard_name(path.name):
                 continue
-            name = path.name
-            if name in used:
-                name = f"live-{label}-{path.name}"
-                if not _is_shard_name(name):
-                    day = _shard_day(path.name) or "1970-01-01"
-                    name = f"live-{label}-ais_{day}.parquet"
-            used.add(name)
-            shutil.copy2(path, dest / name)
+            chosen = None
+            for candidate in _candidate_names(path.name, label):
+                if candidate in used or (dest / candidate).exists():
+                    continue
+                if not _is_shard_name(candidate):
+                    continue
+                chosen = candidate
+                break
+            if chosen is None:
+                raise FetchError("legacy download incomplete")
+            used.add(chosen)
+            shutil.copy2(path, dest / chosen)
             count += 1
     return count
 
@@ -232,24 +394,25 @@ def fetch_source(
     if not token.strip():
         raise FetchError(view_fail)
     assets = view_release(repo, tag, token, view_fail)
-    shards, status = _wanted_assets(assets)
-    wanted = list(shards)
-    if status is not None:
-        wanted.append(status)
+    start_names = _wanted_names(assets)
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    if wanted:
-        download_named_assets(
-            repo=repo,
-            tag=tag,
-            token=token,
-            dest=dest,
-            assets=wanted,
-            fail_reason=download_fail,
-        )
+    accepted = download_with_retries(
+        repo=repo,
+        tag=tag,
+        token=token,
+        dest=dest,
+        start_names=start_names,
+        view_fail=view_fail,
+        download_fail=download_fail,
+    )
+    shards = [accepted[name] for name in start_names if _is_shard_name(name)]
+    status = accepted.get(STATUS_NAME)
     local_shards = [path for path in dest.glob("*.parquet") if _is_shard_name(path.name)]
-    if len(local_shards) != len(shards):
+    if len([name for name in start_names if _is_shard_name(name)]) != len(shards):
+        raise FetchError(download_fail)
+    if any(not (dest / item["name"]).is_file() for item in shards):
         raise FetchError(download_fail)
     status_path = dest / STATUS_NAME
     return {
@@ -258,6 +421,7 @@ def fetch_source(
         "shard_updated": [item.get("updated_at") or "" for item in shards],
         "status_path": status_path if status_path.is_file() else None,
         "status_updated_at": (status or {}).get("updated_at") or "",
+        "local_shard_files": len(local_shards),
     }
 
 
@@ -358,13 +522,25 @@ def main() -> None:
         )
     except FetchError as exc:
         print(f"live shard download failed: {exc.reason}")
+        print("failure step=Download_live_shards exit=1")
         print(
             f"::error::live shard download failed: {exc.reason}",
             file=sys.stderr,
         )
         raise SystemExit(1) from None
-    except Exception:
+    except Exception as exc:
+        import traceback
+
         print("live shard download failed: private download incomplete")
+        print("failure step=Download_live_shards exit=1")
+        frames = traceback.extract_tb(exc.__traceback__)
+        if frames:
+            last = frames[-1]
+            print(
+                f"python_failure {type(exc).__name__} {Path(last.filename).name}:{last.lineno}"
+            )
+        else:
+            print(f"python_failure {type(exc).__name__} fetch_live_shards.py:0")
         print(
             "::error::live shard download failed: private download incomplete",
             file=sys.stderr,

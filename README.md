@@ -22,7 +22,7 @@ Private FishScraper (PR #93) downloads these assets and ignores a Cadastre archi
 
 | Tag | Asset | What it is |
 |-----|--------|------------|
-| `ais-daily-archive` | `ais_daily.tar.zst` | Fleet-filtered SoCal daily parquet. Packed with `--cadastre-only` (aisstream/mixed days omitted) and uploaded only when **≥3500** Cadastre day files remain. Live shards are never packed. |
+| `ais-daily-archive` | `ais_daily.tar.zst` | Fleet-filtered SoCal daily parquet. Packed with `--cadastre-only` and uploaded only when **≥3500** government day files remain. Unreadable days, aisstream rows, and any non-government source are refused. Legacy days with no `ais_source` column, or with no `ais_source` values, still pack. Live shards are never packed. |
 | `fish-reports-latest` | `fish_reports_window.jsonl` | Every boat row from a **fresh** trailing scrape (the whole window, not a delta). The consumer replaces those calendar dates. |
 
 Rows are limited to the SoCal bbox and the fleet allowlist (`deploy/accepted_names.json` unioned with the MMSI maps in `scripts/config.py`). Extract **refuses to run** if that allowlist is empty. This repo does not publish the national Cadastre.
@@ -33,13 +33,13 @@ Rows are limited to the SoCal bbox and the fleet allowlist (`deploy/accepted_nam
 |----------|------------|----------------|
 | Cadastre AIS extract | `0 15 * * *` | Probe Cadastre, restore `data/processed/ais_daily` only from this repo's `ais-daily-archive` Release (`ais_daily.tar.zst`), extract up to **800** days with **6** workers and `--replace-aisstream`, timeout **360** minutes. Pack `--cadastre-only` and upload `ais-daily-archive` only at ≥3500 Cadastre days. Live shards and the merged ingest `ais_daily` folder are never uploaded. No Actions cache for that folder. |
 | Dock fish-report window | `15 0,5,10,15,20 * * *` | Fresh scrape. **2** Pacific days, except the **15:xx UTC** run which uses **21** Pacific days. Uploads the whole window every time. If every requested date returns HTTP 403, the last good `fish_reports_window.jsonl` is left untouched and the upload is skipped while that asset is at most 36 hours old. |
-| Aisstream live ingest | `45 0,5,10,15,20 * * *` and `30 6 * * *` | Check out FishScraper `main` with the deploy key, download private and legacy `aisstream-live` shards, merge them, pull this repo's Releases, rebuild when the archive or live shards change, push `main`. Timeout **120** minutes. Does not deploy the Worker from this repo. A missing private read token, an unreadable private or legacy release, or a partial download fails the job before rebuild or commit. A private release with zero `live-*.parquet` files yet is normal and continues with the legacy shards. |
+| Aisstream live ingest | `45 0,5,10,15,20 * * *` and `30 6 * * *` | Check out FishScraper `main` with the deploy key, download private and legacy `aisstream-live` shards, merge them, pull this repo's Releases, rebuild when the archive or live shards change, push `main`. Timeout **120** minutes. Does not deploy the Worker from this repo. The job fails until `FISHSCRAPER_RELEASE_READ_TOKEN` exists. A missing private read token, an unreadable private or legacy release, or a partial download fails the job before rebuild or commit. A private release with zero `live-*.parquet` files yet is normal and continues with the legacy shards. |
 
 All three workflows also have **workflow_dispatch**. Cadastre dispatch input `max_extract_days` defaults to 800. Fish-report dispatch input `days` overrides the 21/2 rule when set. Ingest dispatch inputs are `scrape_days` (default **2**, used only when `private_fish_scrape` is true), `private_fish_scrape` (default **false**), and `force_rebuild` (default **false**).
 
 Cadastre cron is 15:00 UTC, before private `ais-watch` at 15:30 UTC. The dock cron is at :15, before aisstream live ingest at :45.
 
-Ingest logs are public. The job prints fixed summaries and `changed=true` / `changed=false`. It does not print registries, vessel identifiers, spots, file contents, script stdout, or tokens. After this workflow is green, disable the copy of the job on private FishScraper so both sides do not push `main`.
+Ingest logs are public. The job prints fixed summaries, `changed=true` / `changed=false`, and on failure the step name, exit code, and for Python failures only the exception class and file:line. It does not print registries, vessel identifiers, spots, file contents, script stdout, exception messages, or tokens. After this workflow is green, disable the copy of the job on private FishScraper so both sides do not push `main`.
 
 The legacy private `ais-daily-archive` Release is not readable from this job (the deploy key is git-over-SSH only). The public archive is the only `ais_daily` source. If that asset is missing or under **3500** days, the job warns and the 3500-day guard skips the map rebuild.
 
@@ -115,7 +115,16 @@ After the seed, the next Cadastre run unpacks those 4122 days, extracts only the
 
 ## One-time setup: private live-shard read token
 
-Ingest reads new live shards from private FishScraper. Create a fine-grained personal access token limited to the FishScraper repository only, with repository permission Contents read-only, saved as Actions secret `FISHSCRAPER_RELEASE_READ_TOKEN` in this repo.
+Ingest reads new live shards from private FishScraper. The ingest job fails until `FISHSCRAPER_RELEASE_READ_TOKEN` exists.
+
+Merge order:
+
+1. FishScraper PR #117 first (already merged as `422e6e10cc2e11b303e1819cc10463df21ef0633`)
+2. The secrets
+3. This PR
+4. aisstream-collector PR #8
+
+Create a fine-grained personal access token limited to the FishScraper repository only, with repository permission Contents read-only, saved as Actions secret `FISHSCRAPER_RELEASE_READ_TOKEN` in this repo.
 
 That token is passed only to the download step. It is not a deploy key and it cannot write Releases. The built-in `GITHUB_TOKEN` still reads the public legacy collector Release and this repo's `ais-daily-archive`. Do not print the token, and do not add Worker tokens or `AISSTREAM_API_KEY` here.
 

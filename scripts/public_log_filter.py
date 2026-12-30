@@ -51,6 +51,8 @@ ALLOW = tuple(
         r"^::warning::boatboard spots compare failed; restoring previous spots file\. AIS/map commit continues\.$",
         r"^::error::ais_daily restore failed$",
         r"^::error::command failed\. Output omitted from the public log\.$",
+        r"^failure step=[A-Za-z0-9_ .:+-]+ exit=\d+$",
+        r"^python_failure [A-Za-z_][A-Za-z0-9_]* [A-Za-z0-9_.-]+:\d+$",
         r"^::error::origin is not the FishScraper SSH remote\.$",
         r"^::error::live shard download failed: (missing token|private release unreadable|private download incomplete|legacy release unreadable|legacy download incomplete)$",
         r"^ais_daily has \d+ days \(<3500\)\. Skip rebuild so 2015\+ map docs are not replaced with a 2024 slice\.$",

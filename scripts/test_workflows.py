@@ -57,6 +57,8 @@ def _check_log_filter(workflow: str) -> None:
                     "Wrote map data -> docs/data",
                     "live shards downloaded private=1 legacy=2 assembled=3 status=private stale=false",
                     "github_pat_ABC123",
+                    "failure step=Merge_aisstream_live_shards exit=1",
+                    "python_failure ValueError merge_ais_daily.py:12",
                 ]
             )
             + "\n"
@@ -65,6 +67,8 @@ def _check_log_filter(workflow: str) -> None:
     kept = out.splitlines()
     assert "changed=true" in kept
     assert "live shards downloaded private=1 legacy=2 assembled=3 status=private stale=false" in kept
+    assert "failure step=Merge_aisstream_live_shards exit=1" in kept
+    assert "python_failure ValueError merge_ais_daily.py:12" in kept
     assert "ais_daily has 4122 days (<3500). Skip rebuild so 2015+ map docs are not replaced with a 2024 slice." in kept
     blob = "\n".join(kept)
     assert "366977270" not in blob
@@ -262,6 +266,10 @@ def main() -> None:
     assert "FISHSCRAPER_RELEASE_READ_TOKEN" in readme
     assert "fine-grained personal access token limited to the FishScraper repository only" in readme
     assert "Contents read-only" in readme
+    assert "fails until `FISHSCRAPER_RELEASE_READ_TOKEN` exists" in readme
+    assert "FishScraper PR #117" in readme
+    assert "422e6e10cc2e11b303e1819cc10463df21ef0633" in readme
+    assert "aisstream-collector PR #8" in readme
     assert '45 0,5,10,15,20 * * *' in readme
     assert "30 6 * * *" in readme
 
@@ -327,6 +335,8 @@ def main() -> None:
     assert "actions/upload-artifact" not in ingest
     assert "deploy-docs-worker" not in ingest
     assert "public_log_filter.py" in ingest
+    assert "public_failure.py" in ingest
+    assert "failure step=" in ingest
     download_at = ingest.index("Download live shards")
     merge_at = ingest.index("Merge aisstream live shards")
     rebuild_at = ingest.index("Rebuild stops, map docs, courses, boatboard traffic")
@@ -352,7 +362,9 @@ def main() -> None:
         "secrets.FISHSCRAPER_RELEASE_READ_TOKEN",
     }
     assert not re.search(r"\b\d{9}\b", ingest)
-    assert "|| true" not in ingest.split("Download live shards", 1)[1].split("Local ais_daily coverage", 1)[0]
+    live_block = ingest.split("Download live shards", 1)[1].split("Local ais_daily coverage", 1)[0]
+    assert "gh release download" not in live_block or "|| true" not in live_block
+    assert "delete-asset" not in live_block
 
     _check_log_filter(ingest)
     _check_gh_wrapper(ingest)
