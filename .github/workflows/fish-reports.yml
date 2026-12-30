@@ -10,6 +10,11 @@ name: Dock fish-report window
 # Cron is 15 minutes past the public aisstream-collector handoffs, before
 # private aisstream-ingest at :45. UTC hour 15 uses 21 Pacific days; every
 # other scheduled hour uses 2 Pacific days.
+#
+# If every requested date returns HTTP 403, the scrape leaves the last good
+# Release untouched and sets skip_upload=true so this job does not replace
+# the asset or notes. That path succeeds while fish_reports_window.jsonl is
+# at most 36 hours old (age from the asset updated_at, not publishedAt).
 
 on:
   schedule:
@@ -51,8 +56,10 @@ jobs:
           pip install -r requirements.txt
 
       - name: Scrape a fresh trailing window
+        id: scrape
         env:
           WINDOW_DAYS: ${{ github.event.inputs.days || '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p data/raw/fish_reports
@@ -66,6 +73,7 @@ jobs:
           python3 scripts/scrape_fish_reports.py "${args[@]}"
 
       - name: Upload / update GitHub Release asset
+        if: steps.scrape.outputs.skip_upload != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

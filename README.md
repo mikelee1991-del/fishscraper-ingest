@@ -30,7 +30,7 @@ Rows are limited to the SoCal bbox and the fleet allowlist (`deploy/accepted_nam
 | Workflow | Cron (UTC) | What it does |
 |----------|------------|----------------|
 | Cadastre AIS extract | `0 15 * * *` | Probe Cadastre, restore `data/processed/ais_daily` only from this repo's `ais-daily-archive` Release (`ais_daily.tar.zst`), extract up to **800** days with **6** workers and `--replace-aisstream`, timeout **360** minutes. Upload `ais-daily-archive` only at ≥3500 days. No Actions cache for that folder. |
-| Dock fish-report window | `15 0,5,10,15,20 * * *` | Fresh scrape. **2** Pacific days, except the **15:xx UTC** run which uses **21** Pacific days. Uploads the whole window every time. |
+| Dock fish-report window | `15 0,5,10,15,20 * * *` | Fresh scrape. **2** Pacific days, except the **15:xx UTC** run which uses **21** Pacific days. Uploads the whole window every time. If every requested date returns HTTP 403, the last good `fish_reports_window.jsonl` is left untouched and the upload is skipped while that asset is at most 36 hours old. |
 | Aisstream live ingest | `45 0,5,10,15,20 * * *` and `30 6 * * *` | Check out FishScraper `main` with the deploy key, merge `aisstream-live` shards, pull this repo's Releases, rebuild when the archive or live shards change, push `main`. Timeout **120** minutes. Does not deploy the Worker from this repo. |
 
 All three workflows also have **workflow_dispatch**. Cadastre dispatch input `max_extract_days` defaults to 800. Fish-report dispatch input `days` overrides the 21/2 rule when set. Ingest dispatch inputs are `scrape_days` (default **2**, used only when `private_fish_scrape` is true), `private_fish_scrape` (default **false**), and `force_rebuild` (default **false**).
@@ -128,6 +128,7 @@ python3 -m pip install -r requirements.txt
 python3 scripts/test_pack_min_files.py
 python3 scripts/test_fleet_allowlist.py
 python3 scripts/test_fish_report_window.py
+python3 scripts/test_fish_report_block.py
 python3 scripts/test_plan_extract_backfill.py
 python3 scripts/test_workflows.py
 ```

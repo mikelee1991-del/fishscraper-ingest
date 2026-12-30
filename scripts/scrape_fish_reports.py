@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -26,6 +27,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -49,6 +51,11 @@ RELEASED_RE = re.compile(r"\breleased\b", re.I)
 UP_TO_RE = re.compile(r"\s*\(up to[^)]*\)", re.I)
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PACIFIC = ZoneInfo("America/Los_Angeles")
+RELEASE_TAG = "fish-reports-latest"
+WINDOW_ASSET = "fish_reports_window.jsonl"
+# All-403 runs keep the last good Release unless that asset is older than this.
+MAX_BLOCKED_PUBLISH_AGE = timedelta(hours=36)
+GITHUB_API_VERSION = "2022-11-28"
 
 # Keys private FishScraper merge_fish_report_window.py relies on, plus the
 # fields the yearly shards have always carried.
@@ -342,7 +349,17 @@ def publish_window(rows: list[dict], path: Path) -> dict:
 def fish_report_session() -> requests.Session:
     session = requests.Session()
     session.headers.update(FISH_REPORT_HEADERS)
+    # One attempt per request. A 403 must not be retried by urllib3.
+    adapter = HTTPAdapter(max_retries=0)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
     return session
+
+
+def is_http_403(exc: BaseException) -> bool:
+    """True when the failure is an HTTP 403 from the dock-report site."""
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 403
 
 
 def fetch_day(session: requests.Session, day: date) -> list[dict]:
@@ -352,27 +369,35 @@ def fetch_day(session: requests.Session, day: date) -> list[dict]:
     return parse_day_html(r.text, day)
 
 
-def scrape_days(days: list[date], *, workers: int) -> tuple[list[dict], list[str]]:
-    """Fetch each day. Returns (rows, error dates). Does not write shards."""
+def scrape_days(
+    days: list[date], *, workers: int
+) -> tuple[list[dict], list[str], list[str]]:
+    """Fetch each day. Returns (rows, error dates, HTTP 403 dates).
+
+    Each date is requested at most once. Does not write shards.
+    """
     write_lock = Lock()
     rows: list[dict] = []
     errors: list[str] = []
+    forbidden: list[str] = []
     workers = max(1, int(workers))
 
-    def _job(day: date) -> tuple[str, list[dict], str | None]:
+    def _job(day: date) -> tuple[str, list[dict], str | None, bool]:
         session = fish_report_session()
         try:
             found = fetch_day(session, day)
         except Exception as exc:
             time.sleep(REQUEST_SLEEP_SEC * 3)
-            return day.isoformat(), [], str(exc)
+            return day.isoformat(), [], str(exc), is_http_403(exc)
         time.sleep(REQUEST_SLEEP_SEC)
-        return day.isoformat(), found, None
+        return day.isoformat(), found, None, False
 
-    def _take(day_iso: str, found: list[dict], err: str | None) -> None:
+    def _take(day_iso: str, found: list[dict], err: str | None, blocked: bool) -> None:
         with write_lock:
             if err:
                 errors.append(day_iso)
+                if blocked:
+                    forbidden.append(day_iso)
                 print(f"[warn] {day_iso}: {err}", file=sys.stderr, flush=True)
             else:
                 rows.extend(found)
@@ -386,7 +411,186 @@ def scrape_days(days: list[date], *, workers: int) -> tuple[list[dict], list[str
             futs = [pool.submit(_job, day) for day in days]
             for fut in as_completed(futs):
                 _take(*fut.result())
-    return rows, errors
+    return rows, errors, forbidden
+
+
+class FreshnessUnknown(Exception):
+    """Last good fish_reports_window.jsonl age could not be confirmed."""
+
+
+def parse_github_timestamp(raw: str) -> datetime:
+    text = str(raw or "").strip()
+    if not text:
+        raise FreshnessUnknown("empty GitHub timestamp")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise FreshnessUnknown(f"unparseable GitHub timestamp {raw!r}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def github_api_token() -> str:
+    return (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+
+
+def last_good_window_updated_at(
+    *,
+    repo: str | None = None,
+    token: str | None = None,
+    session: requests.Session | None = None,
+) -> datetime:
+    """Return updated_at of asset fish_reports_window.jsonl on fish-reports-latest.
+
+    Uses the asset timestamp, not the Release published_at (that date stays
+    at the original September publish while assets are replaced).
+    """
+    repo = (repo if repo is not None else os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    token = github_api_token() if token is None else str(token).strip()
+    if not repo:
+        raise FreshnessUnknown(
+            "GITHUB_REPOSITORY is not set; cannot confirm last good publish age"
+        )
+    if not token:
+        raise FreshnessUnknown(
+            "GITHUB_TOKEN is not set; cannot confirm last good publish age"
+        )
+    url = f"https://api.github.com/repos/{repo}/releases/tags/{RELEASE_TAG}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    }
+    own_session = session is None
+    sess = session or requests.Session()
+    try:
+        try:
+            response = sess.get(url, headers=headers, timeout=30)
+        except Exception as exc:
+            raise FreshnessUnknown(
+                f"GitHub API error looking up release {RELEASE_TAG}: {exc}"
+            ) from exc
+        if response.status_code == 404:
+            raise FreshnessUnknown(
+                f"Release tag {RELEASE_TAG} is missing; cannot confirm last good publish age"
+            )
+        if response.status_code != 200:
+            raise FreshnessUnknown(
+                f"GitHub API returned HTTP {response.status_code} for release "
+                f"{RELEASE_TAG}; cannot confirm last good publish age"
+            )
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise FreshnessUnknown(
+                f"GitHub API returned invalid JSON for release {RELEASE_TAG}: {exc}"
+            ) from exc
+    finally:
+        if own_session:
+            sess.close()
+    assets = payload.get("assets") if isinstance(payload, dict) else None
+    if not isinstance(assets, list):
+        raise FreshnessUnknown(
+            f"Release {RELEASE_TAG} has no asset list; cannot confirm last good publish age"
+        )
+    match = next(
+        (
+            asset
+            for asset in assets
+            if isinstance(asset, dict) and asset.get("name") == WINDOW_ASSET
+        ),
+        None,
+    )
+    if match is None:
+        raise FreshnessUnknown(
+            f"Release {RELEASE_TAG} is missing asset {WINDOW_ASSET}; "
+            "cannot confirm last good publish age"
+        )
+    raw = match.get("updated_at") or match.get("updatedAt")
+    if not raw:
+        raise FreshnessUnknown(
+            f"Asset {WINDOW_ASSET} on {RELEASE_TAG} has no updated_at; "
+            "cannot confirm last good publish age"
+        )
+    return parse_github_timestamp(str(raw))
+
+
+def format_age_hours(age: timedelta) -> str:
+    hours = age.total_seconds() / 3600.0
+    text = f"{hours:.4f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def write_github_output(name: str, value: str) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as out:
+        out.write(f"{name}={value}\n")
+
+
+def all_requested_dates_forbidden(
+    days: list[date], errors: list[str], forbidden: list[str]
+) -> bool:
+    if not days:
+        return False
+    requested = {day.isoformat() for day in days}
+    return requested == set(errors) == set(forbidden)
+
+
+def handle_all_403_block(
+    *,
+    n_days: int,
+    now: datetime | None = None,
+    updated_at: datetime | None = None,
+) -> None:
+    """Leave the last good Release untouched after an all-403 window.
+
+    Succeeds with a warning when the asset is at most 36 hours old.
+    Fails when the asset is older than 36 hours or its age is unknown.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    if updated_at is None:
+        try:
+            updated_at = last_good_window_updated_at()
+        except FreshnessUnknown as exc:
+            print(
+                f"::error::All {n_days} requested dates returned HTTP 403, and "
+                f"last good publish age cannot be determined: {exc}",
+                flush=True,
+            )
+            sys.exit(1)
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    updated_at = updated_at.astimezone(timezone.utc)
+    age = now - updated_at
+    age_hours = format_age_hours(age)
+    stamp = updated_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if age > MAX_BLOCKED_PUBLISH_AGE:
+        print(
+            f"::error::All {n_days} requested dates returned HTTP 403. Last good "
+            f"publish of {WINDOW_ASSET} is {age_hours} hours old "
+            f"(updated_at={stamp}), which is more than 36 hours. Leaving the "
+            f"release untouched and failing the run.",
+            flush=True,
+        )
+        sys.exit(1)
+    print(
+        f"::warning::All {n_days} requested dates returned HTTP 403 from "
+        f"socalfishreports.com. Leaving last good release asset and notes "
+        f"untouched. Last good publish of {WINDOW_ASSET} is {age_hours} hours "
+        f"old (updated_at={stamp}).",
+        flush=True,
+    )
+    write_github_output("skip_upload", "true")
+    write_github_output("blocked", "true")
 
 
 def main():
@@ -447,8 +651,11 @@ def main():
             file=sys.stderr,
             flush=True,
         )
-        rows, errors = scrape_days(days, workers=args.workers)
+        rows, errors, forbidden = scrape_days(days, workers=args.workers)
         if errors and not rows:
+            if all_requested_dates_forbidden(days, errors, forbidden):
+                handle_all_403_block(n_days=len(days), now=now)
+                return
             print(
                 f"Refusing to publish an empty window: all {len(errors)} days failed",
                 file=sys.stderr,
