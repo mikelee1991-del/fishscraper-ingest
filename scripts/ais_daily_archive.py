@@ -55,23 +55,87 @@ def local_range(ais_dir: Path) -> tuple[str | None, str | None, int]:
     return dates[0].isoformat(), dates[-1].isoformat(), len(dates)
 
 
-def pack_archive(ais_dir: Path, out_path: Path, min_files: int = 0) -> dict:
+DAY_PARQUET_RE = re.compile(r"^ais_\d{4}-\d{2}-\d{2}\.parquet$")
+LIVE_SHARD_RE = re.compile(r"^live-.*\.parquet$")
+
+
+def live_shard_paths(ais_dir: Path) -> list[Path]:
+    if not ais_dir.is_dir():
+        return []
+    return sorted(p for p in ais_dir.rglob("*.parquet") if LIVE_SHARD_RE.match(p.name))
+
+
+def cadastre_pack_files(ais_dir: Path, *, cadastre_only: bool) -> list[Path]:
+    """Day files eligible for the public ais-daily-archive Release.
+
+    Live shards (live-*.parquet) are never packed. With cadastre_only, days
+    tagged aisstream or mixed are omitted so live-derived rows cannot be
+    uploaded to the public archive.
+    """
+    from ais_day_source import classify_day_source, should_replace_with_cadastre
+
+    if live_shard_paths(ais_dir):
+        raise SystemExit("Refusing to pack: live shard files are present")
+    files: list[Path] = []
+    for path in sorted(ais_dir.glob("ais_*.parquet")):
+        if not DAY_PARQUET_RE.match(path.name):
+            continue
+        if cadastre_only and should_replace_with_cadastre(classify_day_source(path)):
+            continue
+        files.append(path)
+    return files
+
+
+def archive_contains_live_derived(archive: Path) -> bool:
+    """True when a packed archive holds live shards or aisstream/mixed days."""
+    from ais_day_source import classify_day_source, should_replace_with_cadastre
+
+    names = list(iter_archive_member_names(archive))
+    if any(LIVE_SHARD_RE.match(Path(name).name) for name in names):
+        return True
+    # Day classification needs extracted files. Callers that only have names
+    # still catch live-* members above. Full check unpacks to a temp dir.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        unpack_archive(archive, Path(tmp), quiet=True)
+        ais_dir = Path(tmp) / "ais_daily"
+        if live_shard_paths(ais_dir):
+            return True
+        for path in ais_dir.glob("ais_*.parquet"):
+            if should_replace_with_cadastre(classify_day_source(path)):
+                return True
+    return False
+
+
+def pack_archive(
+    ais_dir: Path,
+    out_path: Path,
+    min_files: int = 0,
+    *,
+    cadastre_only: bool = False,
+) -> dict:
     ais_dir = ais_dir.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    files = sorted(ais_dir.glob("ais_*.parquet"))
+    files = cadastre_pack_files(ais_dir, cadastre_only=cadastre_only)
     if not files:
         raise SystemExit(f"No parquet files under {ais_dir}")
     if min_files and len(files) < min_files:
-        start, end, n = local_range(ais_dir)
+        packed_dates = []
+        for path in files:
+            match = re.match(r"ais_(\d{4}-\d{2}-\d{2})\.parquet$", path.name)
+            if match:
+                packed_dates.append(match.group(1))
+        packed_dates.sort()
         print(
             json.dumps(
                 {
                     "refused": True,
                     "reason": "narrower_than_min_files",
-                    "n_files": n,
+                    "n_files": len(files),
                     "min_files": min_files,
-                    "start": start,
-                    "end": end,
+                    "start": packed_dates[0] if packed_dates else None,
+                    "end": packed_dates[-1] if packed_dates else None,
                 }
             )
         )
@@ -110,7 +174,15 @@ def pack_archive(ais_dir: Path, out_path: Path, min_files: int = 0) -> dict:
             for f in files:
                 tar.add(f, arcname=f"ais_daily/{f.name}")
 
-    start, end, n = local_range(ais_dir)
+    packed_dates = []
+    for path in files:
+        match = re.match(r"ais_(\d{4}-\d{2}-\d{2})\.parquet$", path.name)
+        if match:
+            packed_dates.append(parse_iso(match.group(1)))
+    packed_dates.sort()
+    start = packed_dates[0].isoformat() if packed_dates else None
+    end = packed_dates[-1].isoformat() if packed_dates else None
+    n = len(files)
     meta = {
         "archive": str(out_path),
         "bytes": out_path.stat().st_size,
@@ -119,6 +191,7 @@ def pack_archive(ais_dir: Path, out_path: Path, min_files: int = 0) -> dict:
         "end": end,
         "release_tag": RELEASE_TAG,
         "release_asset": out_path.name,
+        "cadastre_only": cadastre_only,
     }
     meta_path = out_path.with_suffix(out_path.suffix + ".json")
     if out_path.name.endswith(".tar.zst"):
@@ -128,15 +201,23 @@ def pack_archive(ais_dir: Path, out_path: Path, min_files: int = 0) -> dict:
     return meta
 
 
-def unpack_archive(archive: Path, dest_parent: Path) -> dict:
+def unpack_archive(archive: Path, dest_parent: Path, *, quiet: bool = False) -> dict:
     """Unpack into dest_parent/ais_daily/ (parquet files).
 
     Existing days in dest are kept. Members in the archive overwrite the
     same path. Extra days already on disk are not deleted.
+    Live shard members are refused so they cannot enter ais_daily.
     """
     dest_parent.mkdir(parents=True, exist_ok=True)
     ais_dir = dest_parent / "ais_daily"
     ais_dir.mkdir(parents=True, exist_ok=True)
+
+    for name in iter_archive_member_names(archive):
+        base = Path(name).name
+        if LIVE_SHARD_RE.match(base):
+            raise SystemExit("Refusing to unpack: archive contains live shards")
+        if base.endswith(".parquet") and not DAY_PARQUET_RE.match(base):
+            raise SystemExit("Refusing to unpack: archive contains a non-day parquet")
 
     if archive.name.endswith(".tar.zst") or archive.suffixes[-2:] == [".tar", ".zst"]:
         import zstandard as zstd
@@ -155,7 +236,8 @@ def unpack_archive(archive: Path, dest_parent: Path) -> dict:
 
     start, end, n = local_range(ais_dir)
     info = {"ais_dir": str(ais_dir), "n_files": n, "start": start, "end": end}
-    print(json.dumps(info, indent=2))
+    if not quiet:
+        print(json.dumps(info, indent=2))
     return info
 
 
@@ -299,6 +381,16 @@ def main() -> None:
             f"(Release uploads pass {MIN_ARCHIVE_DAYS} so a narrow slice cannot clobber history)"
         ),
     )
+    p_pack.add_argument(
+        "--cadastre-only",
+        action="store_true",
+        help="Omit aisstream/mixed days so live-derived rows cannot enter the public archive",
+    )
+    p_guard = sub.add_parser(
+        "assert-public-archive",
+        help="Fail if an archive contains live shards or aisstream/mixed days",
+    )
+    p_guard.add_argument("--archive", type=Path, required=True)
 
     p_unpack = sub.add_parser("unpack", help="Extract archive into data/processed/")
     p_unpack.add_argument("--archive", type=Path, required=True)
@@ -324,7 +416,12 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.cmd == "pack":
-        pack_archive(args.ais_dir, args.out, min_files=args.min_files)
+        pack_archive(
+            args.ais_dir,
+            args.out,
+            min_files=args.min_files,
+            cadastre_only=args.cadastre_only,
+        )
     elif args.cmd == "unpack":
         unpack_archive(args.archive, args.dest)
     elif args.cmd == "range":
@@ -356,6 +453,10 @@ def main() -> None:
         print(json.dumps({"changed": changed, "end": args.end}))
     elif args.cmd == "count":
         print(count_ais_parquet_members(args.archive))
+    elif args.cmd == "assert-public-archive":
+        if archive_contains_live_derived(args.archive):
+            raise SystemExit("public archive contains live-derived AIS")
+        print("public archive has no live-derived AIS")
 
 
 if __name__ == "__main__":

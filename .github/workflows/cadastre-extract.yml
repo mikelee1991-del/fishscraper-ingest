@@ -8,8 +8,9 @@ name: Cadastre AIS extract
 # Daily chunk (same planner as FishScraper watch): up to 800 days, 6 workers,
 # --replace-aisstream. Each run restores data/processed/ais_daily only from
 # Release tag ais-daily-archive / asset ais_daily.tar.zst. There is no Actions
-# cache for that folder. Pack and upload the Release only when the tree has
-# at least 3500 ais_YYYY-MM-DD.parquet files.
+# cache for that folder. Pack --cadastre-only and upload the Release only
+# when at least 3500 Cadastre ais_YYYY-MM-DD.parquet files remain. Live
+# shards and aisstream/mixed days are not packed.
 #
 # Cron 15:00 UTC is before private ais-watch at 15:30 UTC.
 
@@ -133,7 +134,8 @@ jobs:
           python3 scripts/ais_daily_archive.py pack \
             --ais-dir data/processed/ais_daily \
             --out "data/processed/$ARCHIVE_NAME" \
-            --min-files 3500
+            --min-files 3500 \
+            --cadastre-only
           rc=$?
           set -e
           if [ "$rc" -eq 0 ]; then
@@ -155,8 +157,10 @@ jobs:
           set -euo pipefail
           NOTES="Fleet-filtered SoCal ais_daily parquet archive.
           Auto-updated by public Cadastre extract. Do not edit by hand.
-          Not the national Cadastre. Live websocket shards stay on aisstream-collector.
-          Coverage: $(python3 scripts/ais_daily_archive.py range --ais-dir data/processed/ais_daily)"
+          Not the national Cadastre. Live shards are not packed into this asset.
+          Coverage days: $(python3 scripts/ais_daily_archive.py count --archive "data/processed/$ARCHIVE_NAME")"
+          python3 scripts/ais_daily_archive.py assert-public-archive \
+            --archive "data/processed/$ARCHIVE_NAME"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "data/processed/$ARCHIVE_NAME" --clobber
             gh release edit "$RELEASE_TAG" --notes "$NOTES"

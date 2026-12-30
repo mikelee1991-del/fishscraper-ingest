@@ -33,11 +33,12 @@ def _heredoc(text: str, marker: str) -> str:
 
 
 def _check_log_filter(workflow: str) -> None:
-    script = _heredoc(workflow, "PY")
+    path = ROOT / "scripts" / "public_log_filter.py"
+    script = path.read_text()
     assert "def safe_lines" in script
+    assert "ALLOW" in script
+    assert "public_log_filter.py" in workflow
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "public_log_filter.py"
-        path.write_text(script)
         sample = Path(tmp) / "sample.log"
         sample.write_text(
             "\n".join(
@@ -46,27 +47,36 @@ def _check_log_filter(workflow: str) -> None:
                     "Rejected 2 -> data/processed/mmsi_rejected.json",
                     "366977270 'VICTORY' -> ['Victory'] type=30 len=18 score=1000000.0",
                     '{"lat": 33.8455, "lon": -118.3930, "boat_name": "Victory"}',
+                    "spot 33.8, -118.3 Victory",
+                    "Traceback (most recent call last):",
+                    '  File "scripts/merge_ais_daily.py", line 1, in <module>',
                     "merged 2026-10-17: 10 rows (dropped 2 dupes) -> data/processed/ais_daily/ais_2026-10-17.parquet",
-                    "ais_daily has 4122 days (<3500). Skip rebuild.",
+                    "ais_daily has 4122 days (<3500). Skip rebuild so 2015+ map docs are not replaced with a 2024 slice.",
                     "changed=true",
                     "+ private spot row",
                     "Wrote map data -> docs/data",
+                    "live shards downloaded private=1 legacy=2 assembled=3 status=private stale=false",
+                    "github_pat_ABC123",
                 ]
             )
             + "\n"
         )
         out = subprocess.check_output(["python3", str(path), str(sample)], text=True)
     kept = out.splitlines()
-    assert "Selected 4 MMSIs -> data/processed/vessel_mmsi_registry.json" in kept
-    assert "Rejected 2 -> data/processed/mmsi_rejected.json" in kept
-    assert any(line.startswith("merged 2026-10-17:") for line in kept)
     assert "changed=true" in kept
-    assert "Wrote map data -> docs/data" in kept
+    assert "live shards downloaded private=1 legacy=2 assembled=3 status=private stale=false" in kept
+    assert "ais_daily has 4122 days (<3500). Skip rebuild so 2015+ map docs are not replaced with a 2024 slice." in kept
     blob = "\n".join(kept)
     assert "366977270" not in blob
     assert "Victory" not in blob
     assert "33.8455" not in blob
+    assert "33.8" not in blob
+    assert "-118.3" not in blob
     assert "private spot" not in blob
+    assert "Traceback" not in blob
+    assert "Selected 4 MMSIs" not in blob
+    assert "merged 2026-10-17" not in blob
+    assert "github_pat_" not in blob
 
 
 def _check_gh_wrapper(workflow: str) -> None:
@@ -198,6 +208,8 @@ def main() -> None:
     assert "--workers 6" in cadastre
     assert "--replace-aisstream" in cadastre
     assert "--min-files 3500" in cadastre
+    assert "--cadastre-only" in cadastre
+    assert "assert-public-archive" in cadastre
     assert "ais-daily-archive" in cadastre
     assert "ais_daily.tar.zst" in cadastre
     assert "max_extract_days" in cadastre
@@ -247,6 +259,9 @@ def main() -> None:
     assert "cache-mode: none" in readme
     assert "accepted_names.json" in readme
     assert "FISHSCRAPER_DEPLOY_KEY" in readme
+    assert "FISHSCRAPER_RELEASE_READ_TOKEN" in readme
+    assert "fine-grained personal access token limited to the FishScraper repository only" in readme
+    assert "Contents read-only" in readme
     assert '45 0,5,10,15,20 * * *' in readme
     assert "30 6 * * *" in readme
 
@@ -265,7 +280,11 @@ def main() -> None:
     assert "persist-credentials: true" in ingest
     assert "ref: main" in ingest
     assert "INGEST_REPO: mikelee1991-del/fishscraper-ingest" in ingest
+    assert "LIVE_REPO: mikelee1991-del/FishScraper" in ingest
+    assert "LEGACY_LIVE_REPO: mikelee1991-del/aisstream-collector" in ingest
     assert "GITHUB_REPOSITORY: mikelee1991-del/FishScraper" in ingest
+    assert "fetch_live_shards.py" in ingest
+    assert "path: .ingest-public" in ingest
     assert "contents: read" in ingest
     assert "contents: write" not in ingest
     assert "cache-mode: none" in ingest
@@ -298,12 +317,25 @@ def main() -> None:
     assert "boatboard_spots: traffic content changed" in ingest
     assert "<3500" in ingest
     assert 'FISH_REF=main' in ingest
-    assert 'git push || git push origin "HEAD:${FISH_REF}"' in ingest
+    assert 'git push >"$push_log"' in ingest
+    assert 'git push origin "HEAD:${FISH_REF}"' in ingest
     assert "git reset --soft" in ingest
     assert "git pull --rebase --autostash" in ingest
-    assert 'gh release delete-asset "$LIVE_RELEASE" "$(basename "$f")" -R "$LIVE_REPO" --yes || true' in ingest
+    assert "delete-asset" not in ingest
+    assert "gh release upload" not in ingest
+    assert "gh release create" not in ingest
+    assert "actions/upload-artifact" not in ingest
     assert "deploy-docs-worker" not in ingest
     assert "public_log_filter.py" in ingest
+    download_at = ingest.index("Download live shards")
+    merge_at = ingest.index("Merge aisstream live shards")
+    rebuild_at = ingest.index("Rebuild stops, map docs, courses, boatboard traffic")
+    commit_at = ingest.index("Commit docs + config")
+    assert download_at < merge_at < rebuild_at < commit_at
+    download_block = ingest[download_at:merge_at]
+    assert "FISHSCRAPER_RELEASE_READ_TOKEN" in download_block
+    rest = ingest[:download_at] + ingest[merge_at:]
+    assert "secrets.FISHSCRAPER_RELEASE_READ_TOKEN" not in rest
 
     for banned in (
         "set -x",
@@ -314,8 +346,13 @@ def main() -> None:
     ):
         assert banned not in ingest, banned
     secret_refs = set(re.findall(r"secrets\.[A-Z0-9_]+", ingest))
-    assert secret_refs == {"secrets.FISHSCRAPER_DEPLOY_KEY", "secrets.GITHUB_TOKEN"}
+    assert secret_refs == {
+        "secrets.FISHSCRAPER_DEPLOY_KEY",
+        "secrets.GITHUB_TOKEN",
+        "secrets.FISHSCRAPER_RELEASE_READ_TOKEN",
+    }
     assert not re.search(r"\b\d{9}\b", ingest)
+    assert "|| true" not in ingest.split("Download live shards", 1)[1].split("Local ais_daily coverage", 1)[0]
 
     _check_log_filter(ingest)
     _check_gh_wrapper(ingest)
